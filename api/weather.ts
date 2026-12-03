@@ -25,14 +25,21 @@ export default async function handler(req: any, res: any) {
     ny: String(ny ?? '92'),
   });
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
   try {
     const upstream = await fetch(
-      `https://apihub.kma.go.kr/api/typ02/openApi/VilageFcstInfoService_2.0/getUltraSrtFcst?${params.toString()}`
+      `https://apihub.kma.go.kr/api/typ02/openApi/VilageFcstInfoService_2.0/getUltraSrtFcst?${params.toString()}`,
+      { signal: controller.signal }
     );
     const data = await upstream.json();
-    res.setHeader('Cache-Control', 's-maxage=300, stale-while-revalidate=300');
+    if (upstream.ok && data?.response?.header?.resultCode === '00') {
+      res.setHeader('Cache-Control', 's-maxage=300, stale-while-revalidate=300');
+    }
     res.status(upstream.status).json(data);
   } catch (e) {
     res.status(502).json({ error: '기상청 API 호출에 실패했습니다.' });
+  } finally {
+    clearTimeout(timer);
   }
 }

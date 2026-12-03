@@ -10,6 +10,7 @@ export interface PedestrianRouteResult {
 }
 
 const TMAP_APP_KEY = process.env.EXPO_PUBLIC_TMAP_APP_KEY;
+const TMAP_TIMEOUT_MS = 10_000;
 
 /** Tmap 보행자 경로안내 API로 실제 인도/골목을 따라가는 도보 경로를 가져온다. 키가 없거나 요청이 실패하면 null. */
 export async function fetchPedestrianRoute(
@@ -18,6 +19,8 @@ export async function fetchPedestrianRoute(
 ): Promise<PedestrianRouteResult | null> {
   if (!TMAP_APP_KEY) return null;
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TMAP_TIMEOUT_MS);
   try {
     const response = await fetch(
       'https://apis.openapi.sk.com/tmap/routes/pedestrian?version=1&format=json',
@@ -38,6 +41,7 @@ export async function fetchPedestrianRoute(
           resCoordType: 'WGS84GEO',
           searchOption: '0',
         }),
+        signal: controller.signal,
       }
     );
 
@@ -73,5 +77,7 @@ export async function fetchPedestrianRoute(
     };
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }

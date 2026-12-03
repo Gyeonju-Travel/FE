@@ -1,11 +1,28 @@
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import { router } from 'expo-router';
-import { clearTokens, getRefreshToken, saveTokens } from './authStorage';
+import { clearSessionTokens, getAccessToken, getRefreshToken, saveTokens } from './authStorage';
 
 // 백엔드(EXPO_PUBLIC_API_BASE_URL)와 통신하는 코드는 반드시 이 파일의 request()/requestMultipart()를
 // 통해서만 fetch를 호출한다. 새 API 함수를 추가할 때도 이 두 헬퍼를 거치면 [API →]/[API ←]/[API ✕]
 // 로그가 자동으로 남으므로, 다른 곳에서 직접 fetch로 백엔드를 호출하지 않는다.
 const API_BASE_URL = process.env.EXPO_PUBLIC_API_BASE_URL;
+
+const REQUEST_TIMEOUT_MS = 15_000;
+const UPLOAD_TIMEOUT_MS = 30_000;
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = REQUEST_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 interface ApiEnvelope<T> {
   isSuccess: boolean;
@@ -21,6 +38,8 @@ export class ApiError extends Error {
     this.code = code;
   }
 }
+
+class RefreshAuthError extends Error {}
 
 const SENSITIVE_KEYS = ['password', 'passwordConfirmation', 'newPassword', 'newPasswordConfirmation'];
 
@@ -73,17 +92,40 @@ function fallbackErrorMessage(status: number): string {
 // 동시에 여러 요청이 401을 맞아도 재발급 API는 한 번만 타도록(동시 refresh 방지) 진행 중인
 // Promise를 공유한다.
 let refreshInFlight: Promise<string> | null = null;
+let sessionRedirectPending = false;
 
-async function refreshAccessTokenOrThrow(): Promise<string> {
+async function handleSessionExpired(): Promise<void> {
+  // ACCOUNT_EMAIL_KEY는 보존해 다른 계정 재로그인 시 login.tsx의 이전 계정 캐시 정리가 동작하게 둔다.
+  await clearSessionTokens();
+  if (sessionRedirectPending) return;
+  sessionRedirectPending = true;
+  try {
+    router.replace('/login');
+  } catch {
+    // 백그라운드 위치 추적 등 네비게이션이 마운트되지 않은 컨텍스트에서는 무시
+  } finally {
+    setTimeout(() => {
+      sessionRedirectPending = false;
+    }, 500);
+  }
+}
+
+async function refreshAccessTokenOrThrow(failedAccessToken: string): Promise<string> {
   if (refreshInFlight) return refreshInFlight;
+
+  // 다른 요청이 이미 새 토큰으로 갱신을 마쳤다면 재발급 API를 또 부르지 않고 최신 토큰을 바로 쓴다.
+  const latestAccessToken = await getAccessToken();
+  if (latestAccessToken && latestAccessToken !== failedAccessToken) {
+    return latestAccessToken;
+  }
 
   refreshInFlight = (async () => {
     const refreshToken = await getRefreshToken();
-    if (!refreshToken) throw new Error('저장된 refreshToken이 없어요.');
+    if (!refreshToken) throw new RefreshAuthError('저장된 refreshToken이 없어요.');
     if (!API_BASE_URL) throw new Error('서버 주소가 설정되지 않았어요.');
 
     console.log('[API →] POST /api/auth/token/refresh');
-    const response = await fetch(`${API_BASE_URL}/api/auth/token/refresh`, {
+    const response = await fetchWithTimeout(`${API_BASE_URL}/api/auth/token/refresh`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ refreshToken }),
@@ -93,7 +135,11 @@ async function refreshAccessTokenOrThrow(): Promise<string> {
     console.log(`[API ←] ${response.status} POST /api/auth/token/refresh`, json ?? text);
 
     if (!response.ok || !json || !json.isSuccess) {
-      throw new Error(json?.message ?? `토큰 재발급에 실패했어요. (${response.status})`);
+      const msg = json?.message ?? `토큰 재발급에 실패했어요. (${response.status})`;
+      if (response.status === 401 || response.status === 403 || (response.status >= 400 && response.status < 500)) {
+        throw new RefreshAuthError(msg);
+      }
+      throw new Error(msg);
     }
     await saveTokens(json.result.accessToken, json.result.refreshToken);
     return json.result.accessToken;
@@ -127,7 +173,7 @@ async function request<T>(
 
   let response: Response;
   try {
-    response = await fetch(url, {
+    response = await fetchWithTimeout(url, {
       method,
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
@@ -150,19 +196,19 @@ async function request<T>(
     });
     // accessToken이 만료/무효라 401이 난 요청은, 재시도가 아닌 경우에 한해 refreshToken으로
     // 재발급 받아 한 번만 재시도한다. (로그인/회원가입 자체의 401은 accessToken을 안 실었으니
-    // 여기 해당 안 됨) refreshToken마저 안 통하면 그때 로그인 화면으로 되돌린다.
+    // 여기 해당 안 됨) refreshToken마저 인증 거부되면 그때 로그인 화면으로 되돌린다.
     if (response.status === 401 && options.accessToken && !options._isRetry) {
       try {
-        const newAccessToken = await refreshAccessTokenOrThrow();
+        const newAccessToken = await refreshAccessTokenOrThrow(options.accessToken);
         return request<T>(path, { ...options, accessToken: newAccessToken, _isRetry: true });
       } catch (refreshError) {
         console.error(`[API ✕ 토큰 재발급 실패] ${method} ${path}`, refreshError);
-        await clearTokens();
-        router.replace('/login');
+        if (refreshError instanceof RefreshAuthError) {
+          await handleSessionExpired();
+        }
       }
     } else if (response.status === 401 && options.accessToken) {
-      await clearTokens();
-      router.replace('/login');
+      await handleSessionExpired();
     }
     throw new ApiError(json?.message ?? fallbackErrorMessage(response.status), json?.code ?? String(response.status));
   }
@@ -176,8 +222,12 @@ async function request<T>(
 function readLocalFileAsBlob(uri: string): Promise<Blob> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.onload = () => resolve(xhr.response);
+    xhr.onload = () => {
+      if (xhr.response) resolve(xhr.response);
+      else reject(new Error(`로컬 파일이 비어 있어요: ${uri}`));
+    };
     xhr.onerror = () => reject(new Error(`로컬 파일을 읽지 못했어요: ${uri}`));
+    xhr.onabort = () => reject(new Error(`로컬 파일 읽기가 중단됐어요: ${uri}`));
     xhr.responseType = 'blob';
     xhr.open('GET', uri, true);
     xhr.send(null);
@@ -195,27 +245,53 @@ const UPLOAD_RESIZE_STEPS = [
   { maxSide: 800, compress: 0.5 },
 ];
 
+function safeRelease(ref: { release?: () => void } | null | undefined) {
+  try {
+    ref?.release?.();
+  } catch {
+    // 네이티브 리소스 해제 실패는 무시
+  }
+}
+
 async function prepareUploadImage(
   uri: string,
   maxBytes = UPLOAD_MAX_BYTES
 ): Promise<{ blob: Blob; extension: string }> {
-  const extension = uri.split('.').pop()?.toLowerCase() ?? 'jpg';
+  const cleanUri = uri.split(/[?#]/)[0];
+  const extension = cleanUri.split('.').pop()?.toLowerCase() ?? 'jpg';
   const original = await readLocalFileAsBlob(uri);
   if (original.size <= maxBytes && ['jpg', 'jpeg', 'png'].includes(extension)) {
     const mimeType = extension === 'png' ? 'image/png' : 'image/jpeg';
     return { blob: new Blob([original], { type: mimeType }), extension };
   }
 
-  const source = await ImageManipulator.manipulate(uri).renderAsync();
-  const longestSide = Math.max(source.width, source.height);
+  let sourceWidth = 0;
+  let sourceHeight = 0;
+  const probeContext = ImageManipulator.manipulate(uri);
+  const source = await probeContext.renderAsync();
+  try {
+    sourceWidth = source.width;
+    sourceHeight = source.height;
+  } finally {
+    safeRelease(source);
+    safeRelease(probeContext);
+  }
+
+  const longestSide = Math.max(sourceWidth, sourceHeight);
   let blob = original;
   for (const { maxSide, compress } of UPLOAD_RESIZE_STEPS) {
     const context = ImageManipulator.manipulate(uri);
     if (longestSide > maxSide) {
-      context.resize(source.width >= source.height ? { width: maxSide } : { height: maxSide });
+      context.resize(sourceWidth >= sourceHeight ? { width: maxSide } : { height: maxSide });
     }
     const image = await context.renderAsync();
-    const saved = await image.saveAsync({ format: SaveFormat.JPEG, compress });
+    let saved: { uri: string; width: number; height: number };
+    try {
+      saved = await image.saveAsync({ format: SaveFormat.JPEG, compress });
+    } finally {
+      safeRelease(image);
+      safeRelease(context);
+    }
     blob = await readLocalFileAsBlob(saved.uri);
     console.log(`[API] 업로드 사진 리사이즈 ${original.size}B → ${blob.size}B (${saved.width}x${saved.height}, q${compress})`);
     if (blob.size <= maxBytes) break;
@@ -227,37 +303,24 @@ async function prepareUploadImage(
 // 요구해서(없으면 415) Blob으로 명시적인 type을 지정해 붙여준다.
 // (Expo의 FormData 패치가 .entries()를 추가하면서 문자열/Blob이 아닌 커스텀 객체 파트는
 //  "Unsupported FormDataPart implementation" 에러로 거부한다 — {string,type} 트릭 불가.)
-async function requestMultipart<T>(
+async function sendMultipart<T>(
   path: string,
   method: string,
-  requestPart: unknown,
+  buildForm: () => FormData,
   accessToken: string,
-  imageUri?: string | null,
   _isRetry = false
 ): Promise<T> {
-  if (!API_BASE_URL) {
-    console.error('[API] EXPO_PUBLIC_API_BASE_URL이 설정되지 않았습니다. .env를 확인하세요.');
-    throw new ApiError('서버 주소가 설정되지 않았어요.', 'NO_API_BASE_URL');
-  }
-
-  console.log(`[API →] ${method} ${path} (multipart)`, redact(requestPart), imageUri ? '+ image' : '');
-
-  const form = new FormData();
-  form.append('request', new Blob([JSON.stringify(requestPart)], { type: 'application/json' }));
-  if (imageUri) {
-    // 위 "request" 파트와 마찬가지로 실제 Blob이어야 한다. 로컬 파일 uri를 읽어
-    // Blob으로 변환한 뒤 붙인다 ({uri, name, type} 객체 트릭은 더 이상 통하지 않는다).
-    const { blob: imageBlob, extension } = await prepareUploadImage(imageUri);
-    form.append('image', imageBlob, `photo.${extension}`);
-  }
-
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, {
-      method,
-      headers: { Authorization: `Bearer ${accessToken}` },
-      body: form,
-    });
+    response = await fetchWithTimeout(
+      `${API_BASE_URL}${path}`,
+      {
+        method,
+        headers: { Authorization: `Bearer ${accessToken}` },
+        body: buildForm(),
+      },
+      UPLOAD_TIMEOUT_MS
+    );
   } catch (networkError) {
     console.error(`[API ✕ 네트워크 오류] ${method} ${path}`, networkError);
     throw networkError;
@@ -276,16 +339,16 @@ async function requestMultipart<T>(
     });
     if (response.status === 401 && !_isRetry) {
       try {
-        const newAccessToken = await refreshAccessTokenOrThrow();
-        return requestMultipart<T>(path, method, requestPart, newAccessToken, imageUri, true);
+        const newAccessToken = await refreshAccessTokenOrThrow(accessToken);
+        return sendMultipart<T>(path, method, buildForm, newAccessToken, true);
       } catch (refreshError) {
         console.error(`[API ✕ 토큰 재발급 실패] ${method} ${path}`, refreshError);
-        await clearTokens();
-        router.replace('/login');
+        if (refreshError instanceof RefreshAuthError) {
+          await handleSessionExpired();
+        }
       }
     } else if (response.status === 401) {
-      await clearTokens();
-      router.replace('/login');
+      await handleSessionExpired();
     }
     throw new ApiError(json?.message ?? fallbackErrorMessage(response.status), json?.code ?? String(response.status));
   }
@@ -293,12 +356,44 @@ async function requestMultipart<T>(
   return json.result;
 }
 
+async function requestMultipart<T>(
+  path: string,
+  method: string,
+  requestPart: unknown,
+  accessToken: string,
+  imageUri?: string | null
+): Promise<T> {
+  if (!API_BASE_URL) {
+    console.error('[API] EXPO_PUBLIC_API_BASE_URL이 설정되지 않았습니다. .env를 확인하세요.');
+    throw new ApiError('서버 주소가 설정되지 않았어요.', 'NO_API_BASE_URL');
+  }
+
+  console.log(`[API →] ${method} ${path} (multipart)`, redact(requestPart), imageUri ? '+ image' : '');
+
+  const requestJson = JSON.stringify(requestPart);
+  // 401 재시도 시 사진을 다시 리사이즈하지 않도록 한 번만 준비해 재사용한다.
+  const preparedImage = imageUri ? await prepareUploadImage(imageUri) : null;
+
+  return sendMultipart<T>(
+    path,
+    method,
+    () => {
+      const form = new FormData();
+      form.append('request', new Blob([requestJson], { type: 'application/json' }));
+      if (preparedImage) {
+        form.append('image', preparedImage.blob, `photo.${preparedImage.extension}`);
+      }
+      return form;
+    },
+    accessToken
+  );
+}
+
 // 사진 여러 장을 "photos" 파트 여러 개로 보내는 전용 멀티파트 요청 (JSON "request" 파트가 없는 형태).
 async function requestPhotosMultipart<T>(
   path: string,
   photoUris: string[],
-  accessToken: string,
-  _isRetry = false
+  accessToken: string
 ): Promise<T> {
   if (!API_BASE_URL) {
     console.error('[API] EXPO_PUBLIC_API_BASE_URL이 설정되지 않았습니다. .env를 확인하세요.');
@@ -307,53 +402,23 @@ async function requestPhotosMultipart<T>(
 
   console.log(`[API →] POST ${path} (multipart, photos: ${photoUris.length})`);
 
-  const form = new FormData();
   const perPhotoMaxBytes = Math.floor(UPLOAD_MAX_BYTES / Math.max(photoUris.length, 1));
-  for (const uri of photoUris) {
-    const { blob: photoBlob, extension } = await prepareUploadImage(uri, perPhotoMaxBytes);
-    form.append('photos', photoBlob, `photo.${extension}`);
-  }
+  const preparedPhotos = await Promise.all(
+    photoUris.map((uri) => prepareUploadImage(uri, perPhotoMaxBytes))
+  );
 
-  let response: Response;
-  try {
-    response = await fetch(`${API_BASE_URL}${path}`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${accessToken}` },
-      body: form,
-    });
-  } catch (networkError) {
-    console.error(`[API ✕ 네트워크 오류] POST ${path}`, networkError);
-    throw networkError;
-  }
-
-  const text = await response.text();
-  const json = parseEnvelope<T>(text);
-
-  console.log(`[API ←] ${response.status} POST ${path}`, json ?? text);
-
-  if (!response.ok || !json || !json.isSuccess) {
-    console.error(`[API ✕ 실패] POST ${path}`, {
-      status: response.status,
-      code: json?.code,
-      message: json?.message,
-    });
-    if (response.status === 401 && !_isRetry) {
-      try {
-        const newAccessToken = await refreshAccessTokenOrThrow();
-        return requestPhotosMultipart<T>(path, photoUris, newAccessToken, true);
-      } catch (refreshError) {
-        console.error(`[API ✕ 토큰 재발급 실패] POST ${path}`, refreshError);
-        await clearTokens();
-        router.replace('/login');
+  return sendMultipart<T>(
+    path,
+    'POST',
+    () => {
+      const form = new FormData();
+      for (const photo of preparedPhotos) {
+        form.append('photos', photo.blob, `photo.${photo.extension}`);
       }
-    } else if (response.status === 401) {
-      await clearTokens();
-      router.replace('/login');
-    }
-    throw new ApiError(json?.message ?? fallbackErrorMessage(response.status), json?.code ?? String(response.status));
-  }
-
-  return json.result;
+      return form;
+    },
+    accessToken
+  );
 }
 
 export interface TermsAgreementRequest {

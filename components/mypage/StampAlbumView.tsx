@@ -49,10 +49,12 @@ function useScrapRoute(scrapId: string, stops: RouteStop[]) {
     [stops]
   );
   const [segments, setSegments] = useState<(PedestrianRouteResult | null)[]>([]);
-  const [breadcrumb, setBreadcrumb] = useState<LatLng[] | null>(null);
+  // undefined = 로딩 중, null = 저장된 발자취 없음(Tmap 경로로 폴백), LatLng[] = 실제 발자취 있음
+  const [breadcrumb, setBreadcrumb] = useState<LatLng[] | null | undefined>(undefined);
 
   React.useEffect(() => {
     let cancelled = false;
+    setBreadcrumb(undefined);
     getBreadcrumbPath(scrapId).then((path) => {
       if (!cancelled) setBreadcrumb(path.length >= 2 ? path : null);
     });
@@ -62,7 +64,7 @@ function useScrapRoute(scrapId: string, stops: RouteStop[]) {
   }, [scrapId]);
 
   React.useEffect(() => {
-    if (breadcrumb || stopLatLngs.length < 2) {
+    if (breadcrumb !== null || stopLatLngs.length < 2) {
       setSegments([]);
       return;
     }
@@ -288,11 +290,28 @@ export default function StampAlbumScreen({
     // 아이폰 갤러리는 HEIC 원본을 그대로 돌려줄 수 있는데, 그걸 확장자만 .jpg로 붙여 올리면
     // 네이티브(OS가 HEIC를 직접 디코딩)에서는 보이지만 웹 브라우저는 HEIC를 디코딩 못 해서
     // 사진이 안 보인다. 무조건 실제 JPEG로 다시 인코딩해서 올린다 (용량도 같이 줄어든다).
-    const manipulated = await ImageManipulator.manipulate(result.assets[0].uri)
-      .resize({ width: 1600 })
-      .renderAsync();
-    const saved = await manipulated.saveAsync({ format: SaveFormat.JPEG, compress: 0.8 });
-    const uri = saved.uri;
+    let uri: string;
+    const context = ImageManipulator.manipulate(result.assets[0].uri);
+    let manipulated: Awaited<ReturnType<typeof context.renderAsync>> | null = null;
+    try {
+      manipulated = await context.resize({ width: 1600 }).renderAsync();
+      const saved = await manipulated.saveAsync({ format: SaveFormat.JPEG, compress: 0.8 });
+      uri = saved.uri;
+    } catch {
+      setToastMsg('사진을 불러오지 못했어요. 다른 사진으로 시도해주세요.');
+      return;
+    } finally {
+      try {
+        manipulated?.release?.();
+      } catch {
+        // ignore
+      }
+      try {
+        context.release?.();
+      } catch {
+        // ignore
+      }
+    }
     const next = [...photoUris];
     next[index] = uri;
     setPhotoUris(next);

@@ -8,6 +8,8 @@ const KMA_API_KEY = process.env.EXPO_PUBLIC_KMA_API_KEY;
 export async function fetchGyeongjuWeather() {
   if (!KMA_API_KEY) return null;
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
   try {
     const { baseDate, baseTime } = getBaseDateTime(new Date());
     // 발급받은 키는 공공데이터포털이 아니라 기상청 API허브(apihub.kma.go.kr) 키라서
@@ -23,12 +25,15 @@ export async function fetchGyeongjuWeather() {
       ny: String(GYEONGJU_NY),
     });
     const response = await fetch(
-      `https://apihub.kma.go.kr/api/typ02/openApi/VilageFcstInfoService_2.0/getUltraSrtFcst?${params.toString()}`
+      `https://apihub.kma.go.kr/api/typ02/openApi/VilageFcstInfoService_2.0/getUltraSrtFcst?${params.toString()}`,
+      { signal: controller.signal }
     );
     if (!response.ok) return null;
     const data = await response.json();
     return parseWeatherItems(data?.response?.body?.items?.item ?? []);
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }

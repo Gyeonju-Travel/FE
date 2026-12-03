@@ -325,52 +325,96 @@ export default function MapScreen() {
     }
   };
 
+  const searchSeqRef = useRef(0);
+  const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      searchSeqRef.current += 1;
+      if (searchDebounceRef.current) {
+        clearTimeout(searchDebounceRef.current);
+        searchDebounceRef.current = null;
+      }
+    };
+  }, []);
+
   const performSearch = async (kw: string) => {
+    const seq = ++searchSeqRef.current;
     const token = await getAccessToken();
-    if (!token) return;
+    if (!token || seq !== searchSeqRef.current) return;
     setSearching(true);
     try {
       const categories =
         searchCategory && searchCategory !== SAVED_FILTER ? [CATEGORY_CODE[searchCategory]] : undefined;
       const result = await searchPlaces({ keyword: kw, categories, size: 30 }, token);
+      if (seq !== searchSeqRef.current) return;
       setSearchResults(result.places.map(toMapPlace));
     } catch (e) {
+      if (seq !== searchSeqRef.current) return;
       const message = e instanceof ApiError ? e.message : '검색에 실패했어요.';
       setToastSubtitle(undefined);
       setToastMsg(message);
     } finally {
-      setSearching(false);
+      if (seq === searchSeqRef.current) setSearching(false);
     }
   };
 
   // 타이핑할 때마다 자동으로 검색 (300ms 디바운스). '내 저장' 카테고리를 보고 있을 땐
   // 이미 불러온 저장 목록(categoryResults)을 이름으로 걸러서 보여준다 (별도 API 없음).
   useEffect(() => {
+    if (searchDebounceRef.current) {
+      clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
     const trimmed = keyword.trim();
     if (!trimmed) {
+      searchSeqRef.current += 1;
       setSearchResults([]);
       setSearching(false);
       return;
     }
     if (searchCategory === SAVED_FILTER) {
+      searchSeqRef.current += 1;
       setSearching(false);
       setSearchResults(categoryResults.filter((p) => p.name.includes(trimmed)));
       return;
     }
-    const timer = setTimeout(() => {
+    searchDebounceRef.current = setTimeout(() => {
+      searchDebounceRef.current = null;
       performSearch(trimmed);
     }, 300);
-    return () => clearTimeout(timer);
+    return () => {
+      if (searchDebounceRef.current) {
+        clearTimeout(searchDebounceRef.current);
+        searchDebounceRef.current = null;
+      }
+    };
   }, [keyword, searchCategory, categoryResults]);
 
   const handleSearchSubmit = () => {
     const trimmed = keyword.trim();
     if (!trimmed) return;
-    performSearch(trimmed);
+    if (searchDebounceRef.current) {
+      clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+    if (searchCategory === SAVED_FILTER) {
+      searchSeqRef.current += 1;
+      setSearching(false);
+      setSearchResults(categoryResults.filter((p) => p.name.includes(trimmed)));
+    } else {
+      performSearch(trimmed);
+    }
     addRecentSearch(trimmed).then(setRecentSearches);
   };
 
   const handleClearSearch = () => {
+    if (searchDebounceRef.current) {
+      clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+    searchSeqRef.current += 1;
+    setSearching(false);
     setKeyword('');
     setSearchResults([]);
   };

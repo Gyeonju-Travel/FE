@@ -766,22 +766,6 @@ function CreateScheduleView({
         </TouchableOpacity>
       </View>
 
-      <Toast
-        message={toastMsg}
-        subtitle={toastSubtitle}
-        onHide={() => {
-          setToastMsg(null);
-          setToastSubtitle(undefined);
-        }}
-        icon={
-          toastMsg === '출발지를 입력해 주세요!' ? (
-            <ToastDepartureIcon width={18} height={22} />
-          ) : toastMsg === '장소가 너무 많아요!' ? (
-            <ToastPlaceLimitIcon width={21} height={23} />
-          ) : undefined
-        }
-      />
-
       {/* 출발지/날짜 Picker 바텀시트 */}
       {sheetVisible && (
         <>
@@ -850,6 +834,24 @@ function CreateScheduleView({
     </SwipeBackScreen>
   );
 
+  const toastElement = (
+    <Toast
+      message={toastMsg}
+      subtitle={toastSubtitle}
+      onHide={() => {
+        setToastMsg(null);
+        setToastSubtitle(undefined);
+      }}
+      icon={
+        toastMsg === '출발지를 입력해 주세요!' ? (
+          <ToastDepartureIcon width={18} height={22} />
+        ) : toastMsg === '장소가 너무 많아요!' ? (
+          <ToastPlaceLimitIcon width={21} height={23} />
+        ) : undefined
+      }
+    />
+  );
+
   if (showEdit && departureIdx !== null && preview) {
     const selectedPlaces = savedPlaces.filter((p) => selectedIds.has(p.id));
     const orderedPlaces = preview.recommendedPlaces
@@ -859,54 +861,62 @@ function CreateScheduleView({
       .filter((p): p is SavedPlace => !!p);
 
     return (
-      <EditScheduleView
-        departureLabel={DEPARTURE_OPTIONS[departureIdx]}
-        departureCoord={{ lat: preview.departure.latitude, lng: preview.departure.longitude }}
-        departureImageUri={departurePlaces[DEPARTURE_OPTIONS[departureIdx]]?.imageUri ?? null}
-        places={orderedPlaces}
-        isEditing={isEditing}
-        submitting={submitting}
-        onBack={() => {
-          setShowEdit(false);
-          setPreview(null);
-        }}
-        onSaved={async (finalPlaces) => {
-          const token = await getAccessToken();
-          if (!token) {
-            setToastMsg('로그인 정보가 없어요. 다시 로그인해주세요.');
-            setToastSubtitle(undefined);
-            return;
-          }
-          setSubmitting(true);
-          try {
-            const createBody = {
-              matrixToken: preview.matrixToken,
-              orderedPlaceIds: finalPlaces.map((p) => Number(p.id)),
-            };
-            const newDateStr = toIsoDate(yearIdx + YEAR_BASE, monthIdx, dayIdx + 1);
-            if (isEditing && initialSchedule) {
-              await updateSchedule(Number(initialSchedule.id), createBody, token);
-              const oldDateStr = toIsoDate(initialSchedule.year, initialSchedule.month, initialSchedule.day);
-              if (oldDateStr !== newDateStr) onSave(oldDateStr);
-            } else {
-              await createSchedule(createBody, token);
+      <View style={{ flex: 1 }}>
+        <EditScheduleView
+          departureLabel={DEPARTURE_OPTIONS[departureIdx]}
+          departureCoord={{ lat: preview.departure.latitude, lng: preview.departure.longitude }}
+          departureImageUri={departurePlaces[DEPARTURE_OPTIONS[departureIdx]]?.imageUri ?? null}
+          places={orderedPlaces}
+          isEditing={isEditing}
+          submitting={submitting}
+          onBack={() => {
+            setShowEdit(false);
+            setPreview(null);
+          }}
+          onSaved={async (finalPlaces) => {
+            const token = await getAccessToken();
+            if (!token) {
+              setToastMsg('로그인 정보가 없어요. 다시 로그인해주세요.');
+              setToastSubtitle(undefined);
+              return;
             }
-            onSave(newDateStr);
-            onBack();
-          } catch (e) {
-            const message = e instanceof ApiError ? e.message : '일정 저장에 실패했어요. 잠시 후 다시 시도해주세요.';
-            setToastMsg(message);
-            setToastSubtitle(undefined);
-          } finally {
-            setSubmitting(false);
-          }
-        }}
-        underlay={formScreen}
-      />
+            setSubmitting(true);
+            try {
+              const createBody = {
+                matrixToken: preview.matrixToken,
+                orderedPlaceIds: finalPlaces.map((p) => Number(p.id)),
+              };
+              const newDateStr = toIsoDate(yearIdx + YEAR_BASE, monthIdx, dayIdx + 1);
+              if (isEditing && initialSchedule) {
+                await updateSchedule(Number(initialSchedule.id), createBody, token);
+                const oldDateStr = toIsoDate(initialSchedule.year, initialSchedule.month, initialSchedule.day);
+                if (oldDateStr !== newDateStr) onSave(oldDateStr);
+              } else {
+                await createSchedule(createBody, token);
+              }
+              onSave(newDateStr);
+              onBack();
+            } catch (e) {
+              const message = e instanceof ApiError ? e.message : '일정 저장에 실패했어요. 잠시 후 다시 시도해주세요.';
+              setToastMsg(message);
+              setToastSubtitle(undefined);
+            } finally {
+              setSubmitting(false);
+            }
+          }}
+          underlay={formScreen}
+        />
+        {toastElement}
+      </View>
     );
   }
 
-  return formScreen;
+  return (
+    <View style={{ flex: 1 }}>
+      {formScreen}
+      {toastElement}
+    </View>
+  );
 }
 
 // ─── RouteView (경로보기) ──────────────────────────────────────────────────────
@@ -1341,11 +1351,6 @@ export default function ScheduleScreen() {
     }, [])
   );
 
-  useEffect(() => {
-    fetchMonthSchedules(year, month);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [year, month]);
-
   const exitScheduleEditMode = () => {
     setIsEditMode(false);
     setSelectedScheduleIds(new Set());
@@ -1568,7 +1573,8 @@ export default function ScheduleScreen() {
       ]);
       // 목적지로 저장은 해놨지만 실제로 안 간 곳은 경로에서 뺀다 — 출발지는 항상 실제로 거쳤으니
       // 예외. (기기를 바꿨거나 로컬 도착 기록이 지워졌으면 필터링 없이 저장된 장소 전부가 뜬다.)
-      const visitedPlaces = schedule.places.filter((p) => arrivedIds.includes(p.id));
+      const visitedPlaces =
+        arrivedIds.length > 0 ? schedule.places.filter((p) => arrivedIds.includes(p.id)) : schedule.places;
       setViewingRecord({
         scheduleId: Number(schedule.id),
         accessToken: token,

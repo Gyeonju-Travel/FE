@@ -146,65 +146,94 @@ async function getPendingVisits(): Promise<PendingVisit[]> {
   }
 }
 
+// 대기 큐(PENDING_VISITS_KEY / PENDING_FOOTPRINT_METERS_KEY)에 대한 읽기→수정→쓰기가
+// 동시 실행되면 방금 추가된 방문/발자국 기록이 덮어쓰여 유실될 수 있으므로 직렬화한다.
+let pendingSyncQueue: Promise<void> = Promise.resolve();
+function runPendingSyncSerialized(task: () => Promise<void>): Promise<void> {
+  const next = pendingSyncQueue.then(task, task);
+  pendingSyncQueue = next.catch(() => {});
+  return next;
+}
+
 /** 같은 일정·같은 장소로 이미 대기 중이면 중복으로 쌓지 않는다. */
 async function enqueuePendingVisit(visit: PendingVisit): Promise<void> {
-  const current = await getPendingVisits();
-  if (current.some((v) => v.scheduleId === visit.scheduleId && v.placeId === visit.placeId)) return;
-  await AsyncStorage.setItem(PENDING_VISITS_KEY, JSON.stringify([...current, visit]));
+  return runPendingSyncSerialized(async () => {
+    const current = await getPendingVisits();
+    if (current.some((v) => v.scheduleId === visit.scheduleId && v.placeId === visit.placeId)) return;
+    await AsyncStorage.setItem(PENDING_VISITS_KEY, JSON.stringify([...current, visit]));
+  });
 }
 
 async function addPendingFootprintMeters(scheduleId: string, meters: number): Promise<void> {
-  const raw = await AsyncStorage.getItem(PENDING_FOOTPRINT_METERS_KEY);
-  let map: Record<string, number> = {};
-  try {
-    map = raw ? JSON.parse(raw) ?? {} : {};
-  } catch {
-    map = {};
-  }
-  map[scheduleId] = (map[scheduleId] ?? 0) + meters;
-  await AsyncStorage.setItem(PENDING_FOOTPRINT_METERS_KEY, JSON.stringify(map));
+  return runPendingSyncSerialized(async () => {
+    const raw = await AsyncStorage.getItem(PENDING_FOOTPRINT_METERS_KEY);
+    let map: Record<string, number> = {};
+    try {
+      map = raw ? JSON.parse(raw) ?? {} : {};
+    } catch {
+      map = {};
+    }
+    map[scheduleId] = (map[scheduleId] ?? 0) + meters;
+    await AsyncStorage.setItem(PENDING_FOOTPRINT_METERS_KEY, JSON.stringify(map));
+  });
 }
 
 /** 밀려있던 방문 기록·발자국을 다시 서버로 보낸다. 실패한 것만 남기고 나머지는 지운다. */
 export async function flushPendingSync(scheduleId: string, accessToken: string | null): Promise<void> {
   if (!accessToken) return;
-
-  const footprintRaw = await AsyncStorage.getItem(PENDING_FOOTPRINT_METERS_KEY);
-  if (footprintRaw) {
-    try {
-      const map: Record<string, number> = JSON.parse(footprintRaw) ?? {};
-      const pendingMeters = map[scheduleId];
-      if (pendingMeters > 0) {
-        await addScheduleFootprints(Number(scheduleId), Math.round(pendingMeters), accessToken);
-        delete map[scheduleId];
-        await AsyncStorage.setItem(PENDING_FOOTPRINT_METERS_KEY, JSON.stringify(map));
+  return runPendingSyncSerialized(async () => {
+    const footprintRaw = await AsyncStorage.getItem(PENDING_FOOTPRINT_METERS_KEY);
+    if (footprintRaw) {
+      try {
+        const map: Record<string, number> = JSON.parse(footprintRaw) ?? {};
+        const pendingMeters = map[scheduleId];
+        if (pendingMeters > 0) {
+          await addScheduleFootprints(Number(scheduleId), Math.round(pendingMeters), accessToken);
+          // 네트워크 요청 중 다른 컨텍스트가 발자국을 더 쌓았을 수 있으므로 최신 값을 다시 읽어 차감한다.
+          const latestRaw = await AsyncStorage.getItem(PENDING_FOOTPRINT_METERS_KEY);
+          let latestMap: Record<string, number> = {};
+          try {
+            latestMap = latestRaw ? JSON.parse(latestRaw) ?? {} : {};
+          } catch {
+            latestMap = {};
+          }
+          const remainingMeters = (latestMap[scheduleId] ?? 0) - pendingMeters;
+          if (remainingMeters > 0) {
+            latestMap[scheduleId] = remainingMeters;
+          } else {
+            delete latestMap[scheduleId];
+          }
+          await AsyncStorage.setItem(PENDING_FOOTPRINT_METERS_KEY, JSON.stringify(latestMap));
+        }
+      } catch {
+        // 여전히 실패하면 다음 기회에 다시 시도 — 큐는 그대로 둔다.
       }
-    } catch {
-      // 여전히 실패하면 다음 기회에 다시 시도 — 큐는 그대로 둔다.
     }
-  }
 
-  const pendingVisits = await getPendingVisits();
-  if (pendingVisits.length === 0) return;
-  const remaining: PendingVisit[] = [];
-  for (const visit of pendingVisits) {
-    if (visit.scheduleId !== scheduleId) {
-      remaining.push(visit);
-      continue;
+    const pendingVisits = await getPendingVisits();
+    if (pendingVisits.length === 0) return;
+    const succeededKeys = new Set<string>();
+    for (const visit of pendingVisits) {
+      if (visit.scheduleId !== scheduleId) continue;
+      try {
+        await visitPlace(
+          visit.placeId,
+          { scheduleId: Number(visit.scheduleId), latitude: visit.latitude, longitude: visit.longitude },
+          accessToken
+        );
+        succeededKeys.add(`${visit.scheduleId}:${visit.placeId}`);
+      } catch {
+        // 여전히 실패하면 큐에 남긴다.
+      }
     }
-    try {
-      await visitPlace(
-        visit.placeId,
-        { scheduleId: Number(visit.scheduleId), latitude: visit.latitude, longitude: visit.longitude },
-        accessToken
+    if (succeededKeys.size > 0) {
+      const latestVisits = await getPendingVisits();
+      const remaining = latestVisits.filter(
+        (v) => !succeededKeys.has(`${v.scheduleId}:${v.placeId}`)
       );
-    } catch {
-      remaining.push(visit);
+      await AsyncStorage.setItem(PENDING_VISITS_KEY, JSON.stringify(remaining));
     }
-  }
-  if (remaining.length !== pendingVisits.length) {
-    await AsyncStorage.setItem(PENDING_VISITS_KEY, JSON.stringify(remaining));
-  }
+  });
 }
 
 /** 관광지 근접(또는 강제 도착 처리) 시 스탬프를 지급한다. 로컬 저장 + 알림뿐 아니라
@@ -495,6 +524,7 @@ export async function setActiveSchedule(schedule: Schedule): Promise<StartTracki
   const pendingPlaces = schedulePlaces.filter((p) => !arrivedIds.includes(p.id));
 
   await AsyncStorage.setItem(ACTIVE_SCHEDULE_KEY, schedule.id);
+  await AsyncStorage.removeItem(OUTSIDE_GYEONGJU_STREAK_KEY);
   await AsyncStorage.setItem(
     ACTIVE_SCHEDULE_STATE_KEY,
     JSON.stringify({
@@ -552,6 +582,7 @@ export async function setActiveSchedule(schedule: Schedule): Promise<StartTracki
         const awarded = await awardAttractionStamp(departureAttraction, schedule.id, token);
         if (awarded && departureAttraction.placeId != null) {
           await markArrived(schedule.id, String(departureAttraction.placeId));
+          await removePendingPlace(schedule.id, String(departureAttraction.placeId));
         }
       }
     }
@@ -593,7 +624,6 @@ async function endActiveScheduleDueToExit(scheduleId: string): Promise<void> {
   // 기록이 있으면 여기서 마지막으로 한 번 더 시도한다.
   await flushPendingSync(scheduleId, await getAccessToken());
   await stopLocationTracking();
-  DeviceEventEmitter.emit(ACTIVE_SCHEDULE_AUTO_ENDED_EVENT);
   const arrivedIds = await getArrivedPlaceIds(scheduleId);
   if (arrivedIds.length === 0) {
     const token = await getAccessToken();
@@ -618,6 +648,7 @@ async function endActiveScheduleDueToExit(scheduleId: string): Promise<void> {
         // 손상된 값이면 그냥 둔다
       }
     }
+    DeviceEventEmitter.emit(ACTIVE_SCHEDULE_AUTO_ENDED_EVENT);
     await notify(
       '경주 안에서만 일정을 시작할 수 있어요',
       '경주 밖에 있어서 일정이 취소됐어요. 경주에 도착하면 다시 시작해주세요.'
@@ -628,6 +659,8 @@ async function endActiveScheduleDueToExit(scheduleId: string): Promise<void> {
     AUTO_ENDED_SCHEDULE_KEY,
     JSON.stringify({ scheduleId, date: todayIsoDate() })
   );
+  // AUTO_ENDED_SCHEDULE_KEY 기록을 마친 뒤 이벤트를 발행해야 리스너가 최신 상태를 즉시 읽을 수 있다.
+  DeviceEventEmitter.emit(ACTIVE_SCHEDULE_AUTO_ENDED_EVENT);
   await notify('경주를 벗어나 일정이 자동으로 종료됐어요', '오늘 하루를 스크랩으로 기록해보세요!');
 }
 
@@ -644,6 +677,10 @@ export async function getAutoEndedScheduleId(): Promise<string | null> {
   }
 }
 
+// OS가 백그라운드 위치 배치를 짧은 간격으로 연달아 전달하면 태스크가 겹쳐 실행돼
+// AsyncStorage 덮어쓰기·서버 중복 POST가 발생할 수 있으므로 프로미스 체인으로 직렬화한다.
+let locationTaskQueue: Promise<void> = Promise.resolve();
+
 // ─── 통합 백그라운드 위치 추적 태스크 ───────────────────────────────────────────
 if (!TaskManager.isTaskDefined(LOCATION_TRACKING_TASK_NAME)) {
   TaskManager.defineTask(LOCATION_TRACKING_TASK_NAME, async ({ data, error }) => {
@@ -651,117 +688,123 @@ if (!TaskManager.isTaskDefined(LOCATION_TRACKING_TASK_NAME)) {
     const locations = (data as { locations?: Location.LocationObject[] } | undefined)?.locations ?? [];
     if (locations.length === 0) return;
 
-    let lastPoint = await getLastPoint();
-    let total = await getTotalDistanceMeters();
-    const earnedStampIndices = await getEarnedStampIndices();
-    const active = await getActiveSchedule();
-    const scheduleId = active?.scheduleId ?? null;
-    const accessToken = await getAccessToken();
-    let pendingSchedulePlaces = active?.state.places ?? [];
-    const totalPlaceCount = active?.state.totalPlaceCount ?? 0;
-    // 일정이 진행 중일 때만 의미가 있는 값이라, 진행 중인 일정이 없으면 0으로 취급해서
-    // 이전 일정에서 남은 값이 다음 일정에 영향을 주지 않게 한다.
-    let outsideStreak = scheduleId ? Number((await AsyncStorage.getItem(OUTSIDE_GYEONGJU_STREAK_KEY)) ?? '0') || 0 : 0;
-    // 지난번 위치 업데이트 때 서버 저장이 실패해 밀려있던 방문·발자국 기록이 있으면 먼저 재시도한다.
-    if (scheduleId) await flushPendingSync(scheduleId, accessToken);
+    const run = async () => {
+      let lastPoint = await getLastPoint();
+      let total = await getTotalDistanceMeters();
+      const earnedStampIndices = await getEarnedStampIndices();
+      const active = await getActiveSchedule();
+      const scheduleId = active?.scheduleId ?? null;
+      const accessToken = await getAccessToken();
+      let pendingSchedulePlaces = active?.state.places ?? [];
+      const totalPlaceCount = active?.state.totalPlaceCount ?? 0;
+      // 일정이 진행 중일 때만 의미가 있는 값이라, 진행 중인 일정이 없으면 0으로 취급해서
+      // 이전 일정에서 남은 값이 다음 일정에 영향을 주지 않게 한다.
+      let outsideStreak = scheduleId ? Number((await AsyncStorage.getItem(OUTSIDE_GYEONGJU_STREAK_KEY)) ?? '0') || 0 : 0;
+      // 지난번 위치 업데이트 때 서버 저장이 실패해 밀려있던 방문·발자국 기록이 있으면 먼저 재시도한다.
+      if (scheduleId) await flushPendingSync(scheduleId, accessToken);
 
-    for (const loc of locations) {
-      const point: LatLng = { lat: loc.coords.latitude, lng: loc.coords.longitude };
+      for (const loc of locations) {
+        const point: LatLng = { lat: loc.coords.latitude, lng: loc.coords.longitude };
 
-      // (1) 거리 누적 → 발자국 (일정이 진행 중이면 그 일정의 앨범에도 증가분을 동기화)
-      // 경주를 벗어난 구간(예: 집에 돌아가는 길)은 발자국으로 안 쳐준다.
-      const withinGyeongju = isWithinGyeongju(point);
-      if (lastPoint && withinGyeongju) {
-        const segment = haversineMeters(lastPoint.lat, lastPoint.lng, point.lat, point.lng);
-        if (segment > 0 && segment < MAX_VALID_JUMP_METERS) {
-          total += segment;
-          if (scheduleId && accessToken) {
-            const meters = Math.round(segment);
-            if (meters > 0) {
-              try {
-                await addScheduleFootprints(Number(scheduleId), meters, accessToken);
-              } catch {
-                // 서버 동기화 실패는 큐에 남겨서 다음 위치 업데이트 때 다시 시도한다.
-                // 로컬 누적치(total)는 이미 반영됐다.
-                await addPendingFootprintMeters(scheduleId, meters);
-              }
-            }
-          }
-        }
-      }
-      // 계획한 장소가 아닌 곳에 들렀어도 스크랩 화면에 실제 경로로 보여주기 위한 발자취 기록.
-      if (scheduleId && withinGyeongju) await appendBreadcrumbPoint(scheduleId, point);
-      lastPoint = point;
-
-      // (4) 경주 경계 이탈 감지 → 연속 OUTSIDE_GYEONGJU_STREAK_THRESHOLD회 확인되면 자동 종료.
-      if (scheduleId) {
-        outsideStreak = withinGyeongju ? 0 : outsideStreak + 1;
-        if (outsideStreak >= OUTSIDE_GYEONGJU_STREAK_THRESHOLD) {
-          await AsyncStorage.setItem(TOTAL_DISTANCE_KEY, String(total));
-          await AsyncStorage.setItem(LAST_POINT_KEY, JSON.stringify(lastPoint));
-          await AsyncStorage.removeItem(OUTSIDE_GYEONGJU_STREAK_KEY);
-          await endActiveScheduleDueToExit(scheduleId);
-          return;
-        }
-      }
-
-      // (2) 관광지 6곳 근접 체크 → 스탬프 지급 (+ 6개 다 모으면 constants/stamps.ts에서 "경주마스터" 자동 지급)
-      for (const attraction of GEOFENCE_ATTRACTIONS) {
-        if (earnedStampIndices.has(attraction.stampIndex)) continue;
-        const dist = haversineMeters(point.lat, point.lng, attraction.latitude, attraction.longitude);
-        if (dist <= ARRIVAL_RADIUS_METERS) {
-          const awarded = await awardAttractionStamp(attraction, scheduleId, accessToken);
-          if (awarded) earnedStampIndices.add(attraction.stampIndex);
-        }
-      }
-
-      // (3) 진행 중인 일정 장소 근접 체크 → 도착 표시. 일정을 전부 돌았으면 "완벽한여행" 지급.
-      if (scheduleId && pendingSchedulePlaces.length > 0) {
-        const stillPending: ActiveSchedulePlace[] = [];
-        for (const place of pendingSchedulePlaces) {
-          const dist = haversineMeters(point.lat, point.lng, place.lat, place.lng);
-          if (dist <= ARRIVAL_RADIUS_METERS) {
-            const isNew = await markArrived(scheduleId, place.id);
-            if (isNew) {
-              await notify('도착했어요! 🐾', `${place.name}에 도착했어요.`);
-              await removePendingPlace(scheduleId, place.id);
-              if (accessToken) {
+        // (1) 거리 누적 → 발자국 (일정이 진행 중이면 그 일정의 앨범에도 증가분을 동기화)
+        // 경주를 벗어난 구간(예: 집에 돌아가는 길)은 발자국으로 안 쳐준다.
+        const withinGyeongju = isWithinGyeongju(point);
+        if (lastPoint && withinGyeongju) {
+          const segment = haversineMeters(lastPoint.lat, lastPoint.lng, point.lat, point.lng);
+          if (segment > 0 && segment < MAX_VALID_JUMP_METERS) {
+            total += segment;
+            if (scheduleId && accessToken) {
+              const meters = Math.round(segment);
+              if (meters > 0) {
                 try {
-                  await visitPlace(
-                    Number(place.id),
-                    { scheduleId: Number(scheduleId), latitude: point.lat, longitude: point.lng },
-                    accessToken
-                  );
+                  await addScheduleFootprints(Number(scheduleId), meters, accessToken);
                 } catch {
-                  // 방문 기록 서버 저장 실패는 큐에 남겨서 다음 위치 업데이트 때 다시 시도한다.
-                  // 로컬 도착 표시(체크마크)는 이미 반영됐다.
-                  await enqueuePendingVisit({
-                    scheduleId,
-                    placeId: Number(place.id),
-                    latitude: point.lat,
-                    longitude: point.lng,
-                  });
+                  // 서버 동기화 실패는 큐에 남겨서 다음 위치 업데이트 때 다시 시도한다.
+                  // 로컬 누적치(total)는 이미 반영됐다.
+                  await addPendingFootprintMeters(scheduleId, meters);
                 }
               }
             }
-          } else {
-            stillPending.push(place);
           }
         }
-        pendingSchedulePlaces = stillPending;
+        // 계획한 장소가 아닌 곳에 들렀어도 스크랩 화면에 실제 경로로 보여주기 위한 발자취 기록.
+        if (scheduleId && withinGyeongju) await appendBreadcrumbPoint(scheduleId, point);
+        lastPoint = point;
 
-        if (pendingSchedulePlaces.length === 0 && totalPlaceCount > 0) {
-          const awarded = await awardStamp(PERFECT_TRIP_STAMP_INDEX);
-          await notifyPerfectTrip(awarded);
+        // (4) 경주 경계 이탈 감지 → 연속 OUTSIDE_GYEONGJU_STREAK_THRESHOLD회 확인되면 자동 종료.
+        if (scheduleId) {
+          outsideStreak = withinGyeongju ? 0 : outsideStreak + 1;
+          if (outsideStreak >= OUTSIDE_GYEONGJU_STREAK_THRESHOLD) {
+            await AsyncStorage.setItem(TOTAL_DISTANCE_KEY, String(total));
+            await AsyncStorage.setItem(LAST_POINT_KEY, JSON.stringify(lastPoint));
+            await AsyncStorage.removeItem(OUTSIDE_GYEONGJU_STREAK_KEY);
+            await endActiveScheduleDueToExit(scheduleId);
+            return;
+          }
+        }
+
+        // (2) 관광지 6곳 근접 체크 → 스탬프 지급 (+ 6개 다 모으면 constants/stamps.ts에서 "경주마스터" 자동 지급)
+        for (const attraction of GEOFENCE_ATTRACTIONS) {
+          if (earnedStampIndices.has(attraction.stampIndex)) continue;
+          const dist = haversineMeters(point.lat, point.lng, attraction.latitude, attraction.longitude);
+          if (dist <= ARRIVAL_RADIUS_METERS) {
+            const awarded = await awardAttractionStamp(attraction, scheduleId, accessToken);
+            if (awarded) earnedStampIndices.add(attraction.stampIndex);
+          }
+        }
+
+        // (3) 진행 중인 일정 장소 근접 체크 → 도착 표시. 일정을 전부 돌았으면 "완벽한여행" 지급.
+        if (scheduleId && pendingSchedulePlaces.length > 0) {
+          const stillPending: ActiveSchedulePlace[] = [];
+          for (const place of pendingSchedulePlaces) {
+            const dist = haversineMeters(point.lat, point.lng, place.lat, place.lng);
+            if (dist <= ARRIVAL_RADIUS_METERS) {
+              const isNew = await markArrived(scheduleId, place.id);
+              await removePendingPlace(scheduleId, place.id);
+              if (isNew) {
+                await notify('도착했어요! 🐾', `${place.name}에 도착했어요.`);
+                if (accessToken) {
+                  try {
+                    await visitPlace(
+                      Number(place.id),
+                      { scheduleId: Number(scheduleId), latitude: point.lat, longitude: point.lng },
+                      accessToken
+                    );
+                  } catch {
+                    // 방문 기록 서버 저장 실패는 큐에 남겨서 다음 위치 업데이트 때 다시 시도한다.
+                    // 로컬 도착 표시(체크마크)는 이미 반영됐다.
+                    await enqueuePendingVisit({
+                      scheduleId,
+                      placeId: Number(place.id),
+                      latitude: point.lat,
+                      longitude: point.lng,
+                    });
+                  }
+                }
+              }
+            } else {
+              stillPending.push(place);
+            }
+          }
+          pendingSchedulePlaces = stillPending;
+
+          if (pendingSchedulePlaces.length === 0 && totalPlaceCount > 0) {
+            const awarded = await awardStamp(PERFECT_TRIP_STAMP_INDEX);
+            await notifyPerfectTrip(awarded);
+          }
         }
       }
-    }
 
-    await AsyncStorage.setItem(TOTAL_DISTANCE_KEY, String(total));
-    await AsyncStorage.setItem(LAST_POINT_KEY, JSON.stringify(lastPoint));
-    if (scheduleId) {
-      await AsyncStorage.setItem(OUTSIDE_GYEONGJU_STREAK_KEY, String(outsideStreak));
-    }
+      await AsyncStorage.setItem(TOTAL_DISTANCE_KEY, String(total));
+      await AsyncStorage.setItem(LAST_POINT_KEY, JSON.stringify(lastPoint));
+      if (scheduleId) {
+        await AsyncStorage.setItem(OUTSIDE_GYEONGJU_STREAK_KEY, String(outsideStreak));
+      }
+    };
+
+    const next = locationTaskQueue.then(run, run);
+    locationTaskQueue = next.catch(() => {});
+    return next;
   });
 }
 
@@ -845,16 +888,24 @@ export async function startLocationTracking(): Promise<boolean> {
 }
 
 export async function stopLocationTracking(): Promise<void> {
-  const alreadyStarted = await Location.hasStartedLocationUpdatesAsync(LOCATION_TRACKING_TASK_NAME);
-  if (alreadyStarted) {
-    await Location.stopLocationUpdatesAsync(LOCATION_TRACKING_TASK_NAME);
+  try {
+    const alreadyStarted = await Location.hasStartedLocationUpdatesAsync(LOCATION_TRACKING_TASK_NAME);
+    if (alreadyStarted) {
+      await Location.stopLocationUpdatesAsync(LOCATION_TRACKING_TASK_NAME);
+    }
+  } catch {
+    // 웹 환경이거나 네이티브 위치 태스크가 없는 경우에도 로컬 추적 상태 정리를 계속 진행한다.
   }
   await clearActiveSchedule();
-  await dismissTrackingNotification();
+  await dismissTrackingNotification().catch(() => {});
 }
 
 export async function isLocationTrackingActive(): Promise<boolean> {
-  return Location.hasStartedLocationUpdatesAsync(LOCATION_TRACKING_TASK_NAME);
+  try {
+    return await Location.hasStartedLocationUpdatesAsync(LOCATION_TRACKING_TASK_NAME);
+  } catch {
+    return false;
+  }
 }
 
 /** 로그아웃/회원탈퇴 시 호출한다. 진행 중인 일정 추적 상태, 발자국 거리, 스크랩 대상 등은
@@ -862,7 +913,11 @@ export async function isLocationTrackingActive(): Promise<boolean> {
  * 계정으로 로그인했을 때 이전 계정의 진행 상태가 그대로 섞여 보인다. */
 export async function clearLocalTrackingData(): Promise<void> {
   await stopLocationTracking(); // 백그라운드 추적 중지 + ACTIVE_SCHEDULE_KEY/STATE 정리 + 추적 알림 제거
-  await cancelScrapReminder(); // 예약된 21시 알림 취소
+  await cancelScrapReminder().catch(() => {}); // 예약된 21시 알림 취소
+  const allKeys = await AsyncStorage.getAllKeys().catch(() => [] as readonly string[]);
+  const dynamicKeys = allKeys.filter(
+    (k) => k.startsWith(ARRIVED_PLACES_KEY_PREFIX) || k.startsWith(BREADCRUMB_KEY_PREFIX)
+  );
   await AsyncStorage.multiRemove([
     TOTAL_DISTANCE_KEY,
     LAST_POINT_KEY,
@@ -870,6 +925,9 @@ export async function clearLocalTrackingData(): Promise<void> {
     TODAYS_SCRAP_SCHEDULE_KEY,
     SCRAPPED_SCHEDULE_IDS_KEY,
     AUTO_ENDED_SCHEDULE_KEY,
+    PENDING_VISITS_KEY,
+    PENDING_FOOTPRINT_METERS_KEY,
+    ...dynamicKeys,
   ]);
 }
 
@@ -880,6 +938,7 @@ export async function cancelActiveSchedule(scheduleId: string): Promise<boolean>
   if (!isActive) return false;
 
   await stopLocationTracking();
+  await AsyncStorage.removeItem(OUTSIDE_GYEONGJU_STREAK_KEY);
   // 취소 후 같은 일정을 다시 시작할 수도 있으니, 이번 시도의 발자취와 도착(장소별 체크마크)
   // 기록도 여기서 지워서 다음 시도가 "이미 다 갔다 왔다"는 상태로 시작하지 않게 한다.
   await clearBreadcrumbPath(scheduleId);

@@ -1131,14 +1131,15 @@ function TravelHistoryView({
       const stops: RouteStop[] = detail
         ? [
             { id: 'departure', name: detail.departure.name, latitude: detail.departure.latitude, longitude: detail.departure.longitude },
-            ...detail.places
-              .filter((p) => arrivedIds.includes(String(p.placeId)))
-              .map((p) => ({
-                id: String(p.placeId),
-                name: p.name,
-                latitude: p.latitude,
-                longitude: p.longitude,
-              })),
+            ...(arrivedIds.length > 0
+              ? detail.places.filter((p) => arrivedIds.includes(String(p.placeId)))
+              : detail.places
+            ).map((p) => ({
+              id: String(p.placeId),
+              name: p.name,
+              latitude: p.latitude,
+              longitude: p.longitude,
+            })),
           ]
         : [];
       setViewingScrap({

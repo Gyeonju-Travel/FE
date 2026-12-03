@@ -13,14 +13,17 @@ function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }
 
-/** 초단기예보(getUltraSrtFcst) 발표시각은 매시 30분 생성, :45 이후부터 조회 가능. */
+const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+/** 초단기예보(getUltraSrtFcst) 발표시각은 매시 30분 생성, :45 이후부터 조회 가능.
+ * 기상청 API는 KST(UTC+9) 기준이므로 해외 기기(App Store 심사 등)에서도 KST로 계산한다. */
 export function getBaseDateTime(now: Date): { baseDate: string; baseTime: string } {
-  const base = new Date(now);
-  if (base.getMinutes() < 45) {
-    base.setHours(base.getHours() - 1);
+  const kst = new Date(now.getTime() + KST_OFFSET_MS);
+  if (kst.getUTCMinutes() < 45) {
+    kst.setUTCHours(kst.getUTCHours() - 1);
   }
-  const baseDate = `${base.getFullYear()}${pad2(base.getMonth() + 1)}${pad2(base.getDate())}`;
-  const baseTime = `${pad2(base.getHours())}30`;
+  const baseDate = `${kst.getUTCFullYear()}${pad2(kst.getUTCMonth() + 1)}${pad2(kst.getUTCDate())}`;
+  const baseTime = `${pad2(kst.getUTCHours())}30`;
   return { baseDate, baseTime };
 }
 
@@ -59,10 +62,12 @@ export function parseWeatherItems(items: any[]): GyeongjuWeather | null {
   const nearestItems = items.filter((it: any) => `${it.fcstDate}${it.fcstTime}` === nearestKey);
 
   const byCategory = Object.fromEntries(nearestItems.map((it: any) => [it.category, it.fcstValue]));
-  if (!byCategory.T1H) return null;
+  if (byCategory.T1H === undefined || byCategory.T1H === null || byCategory.T1H === '') return null;
+  const temp = Number(byCategory.T1H);
+  if (!Number.isFinite(temp)) return null;
 
   return {
-    temperatureC: Math.round(Number(byCategory.T1H)),
+    temperatureC: Math.round(temp),
     sky: skyFromCodes(byCategory.SKY ?? '1', byCategory.PTY ?? '0'),
   };
 }

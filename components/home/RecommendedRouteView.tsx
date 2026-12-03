@@ -78,7 +78,10 @@ export default function RecommendedRouteView({
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [result, setResult] = useState<RecommendedRouteResultResponse | null>(null);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const completeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+  const submittingRef = useRef(false);
 
   const [pickerType, setPickerType] = useState<'location' | 'date' | null>(null);
   const [sheetVisible, setSheetVisible] = useState(false);
@@ -87,8 +90,11 @@ export default function RecommendedRouteView({
   const swipeClosing = useRef(false);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      if (pollRef.current) clearInterval(pollRef.current);
+      mountedRef.current = false;
+      if (pollRef.current) clearTimeout(pollRef.current);
+      if (completeTimerRef.current) clearTimeout(completeTimerRef.current);
     };
   }, []);
 
@@ -190,10 +196,17 @@ export default function RecommendedRouteView({
       setToastMsg(`${dogName}의 오늘 컨디션을 선택해주세요.`);
       return;
     }
+    if (submittingRef.current) return;
+    submittingRef.current = true;
 
     const token = await getAccessToken();
     if (!token) {
-      setToastMsg('로그인 정보가 없어요. 다시 로그인해주세요.');
+      submittingRef.current = false;
+      if (mountedRef.current) setToastMsg('로그인 정보가 없어요. 다시 로그인해주세요.');
+      return;
+    }
+    if (!mountedRef.current) {
+      submittingRef.current = false;
       return;
     }
 
@@ -208,33 +221,53 @@ export default function RecommendedRouteView({
         },
         token
       );
+      if (!mountedRef.current) {
+        submittingRef.current = false;
+        return;
+      }
 
-      pollRef.current = setInterval(async () => {
+      const scheduleNextPoll = () => {
+        if (!mountedRef.current) return;
+        pollRef.current = setTimeout(pollStatus, STATUS_POLL_INTERVAL_MS);
+      };
+
+      const pollStatus = async () => {
+        if (!mountedRef.current) return;
         try {
           const status = await getRecommendedRouteStatus(job.recommendationId, token);
+          if (!mountedRef.current) return;
 
           if (status.status === 'COMPLETED') {
-            if (pollRef.current) clearInterval(pollRef.current);
             const routeResult = await getRecommendedRouteResult(job.recommendationId, token);
+            if (!mountedRef.current) return;
             // 실제 생성이 로딩 화면의 1~4단계 연출보다 빨리 끝나도, 그 연출을 끝까지 볼 수 있게
             // 남은 시간만큼 더 기다렸다가 결과 화면으로 넘어간다.
             const remainingMs = MIN_LOADING_MS - (Date.now() - creatingStartedAt);
-            setTimeout(() => {
+            completeTimerRef.current = setTimeout(() => {
+              if (!mountedRef.current) return;
+              submittingRef.current = false;
               setResult(routeResult);
               setCreating(false);
             }, Math.max(0, remainingMs));
           } else if (status.status === 'FAILED') {
-            if (pollRef.current) clearInterval(pollRef.current);
+            submittingRef.current = false;
             setCreating(false);
             setToastMsg(status.errorMessage ?? '추천 경로 생성에 실패했어요. 잠시 후 다시 시도해주세요.');
+          } else {
+            scheduleNextPoll();
           }
         } catch (e) {
-          if (pollRef.current) clearInterval(pollRef.current);
+          if (!mountedRef.current) return;
+          submittingRef.current = false;
           setCreating(false);
           setToastMsg(e instanceof ApiError ? e.message : '추천 경로 상태를 확인하지 못했어요.');
         }
-      }, STATUS_POLL_INTERVAL_MS);
+      };
+
+      scheduleNextPoll();
     } catch (e) {
+      submittingRef.current = false;
+      if (!mountedRef.current) return;
       setCreating(false);
       setToastMsg(e instanceof ApiError ? e.message : '추천 경로를 만들지 못했어요. 잠시 후 다시 시도해주세요.');
     }
@@ -331,9 +364,11 @@ export default function RecommendedRouteView({
                     onSelect={(i) => {
                       setTYear(i);
                       const minMo = i === currentYearIdx ? currentMonthIdx : 0;
-                      if (tMonth < minMo) setTMonth(minMo);
-                      const max = getDaysCount(i, Math.max(tMonth, minMo)) - 1;
-                      if (tDay > max) setTDay(max);
+                      const nextMo = Math.max(tMonth, minMo);
+                      if (nextMo !== tMonth) setTMonth(nextMo);
+                      const max = getDaysCount(i, nextMo) - 1;
+                      const minDay = i === currentYearIdx && nextMo === currentMonthIdx ? currentDayIdx : 0;
+                      if (tDay > max || tDay < minDay) setTDay(Math.min(Math.max(tDay, minDay), max));
                     }}
                   />
                   <WheelPicker
@@ -345,7 +380,8 @@ export default function RecommendedRouteView({
                     onSelect={(i) => {
                       setTMonth(i);
                       const max = getDaysCount(tYear, i) - 1;
-                      if (tDay > max) setTDay(max);
+                      const minDay = tYear === currentYearIdx && i === currentMonthIdx ? currentDayIdx : 0;
+                      if (tDay > max || tDay < minDay) setTDay(Math.min(Math.max(tDay, minDay), max));
                     }}
                   />
                   <WheelPicker
