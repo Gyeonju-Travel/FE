@@ -95,83 +95,101 @@ export default function HomeScreen() {
   // 스탬프가 있는지 큐에서 하나 꺼내 토스트로 보여준다.
   useFocusEffect(
     useCallback(() => {
+      let active = true;
       (async () => {
-        setEarnedStampIndices(await getDisplayStampIndices());
-        setRecentStampIndices(await getRecentStampIndices(HOME_STAMP_PREVIEW_SLOTS));
+        const [displayStamps, recentStamps, token] = await Promise.all([
+          getDisplayStampIndices(),
+          getRecentStampIndices(HOME_STAMP_PREVIEW_SLOTS),
+          getAccessToken(),
+        ]);
+        if (!active) return;
+        setEarnedStampIndices(displayStamps);
+        setRecentStampIndices(recentStamps);
 
-        const token = await getAccessToken();
         if (token) {
-          try {
-            const home = await getHome(token);
-            setDog({ name: home.petName, photoUri: home.petProfileImageUrl });
-            setPersonalityLabel(
-              getPersonalityComboLabel(home.petPersonalities) ??
-                home.petPersonalities.map(personalityToLabel).join(' · ')
-            );
-            const mappedPlaces = home.places
-              .filter((p) => isMainAttraction(p.placeName))
-              .map((p) => ({
-                id: String(p.placeId),
-                name: p.placeName,
-                category: '관광지' as const,
-                tags: [],
-                imageUri: p.imageUrl,
-                latitude: p.latitude,
-                longitude: p.longitude,
-                address: '',
-                phone: '',
-                hours: '',
-              }));
-            // BEST 장소(첨성대/핑크뮬리/황리단길)를 맨 위로 올린다 (안정 정렬이라 나머지 순서는 유지됨).
-            mappedPlaces.sort((a, b) => Number(isBestAttraction(b.name)) - Number(isBestAttraction(a.name)));
-            setPlaces(mappedPlaces);
-          } catch (e) {
-            // 인사말/카드는 기본값으로도 자연스럽게 보이므로 조용히 무시
-          }
-
-          // 발자국 수는 "오늘까지 모은" 전체 누적치라, home.footprintCount(단일 값) 하나만
-          // 믿지 않고 여행 기록(완료된 일정) 전부의 스탬프 앨범 footprintCount를 직접 더한다.
-          try {
-            const travelRecords = await getTravelRecords(token);
-            const albums = await Promise.all(
-              travelRecords.records.map((r) => getStampAlbum(r.scheduleId, token).catch(() => null))
-            );
-            const total = albums.reduce((sum, album) => sum + (album?.footprintCount ?? 0), 0);
-            setFootprintCount(total);
-          } catch (e) {
-            // 발자국 합계 집계 실패는 조용히 무시 — 이전에 표시된 값을 유지한다.
-          }
-
-          try {
-            setHasUnreadNotification(await hasUnreadUpdateNews());
-          } catch (e) {
-            // 알림 미확인 개수 조회 실패는 무시 — 벨 아이콘은 이전 상태로 유지된다.
-          }
+          await Promise.all([
+            (async () => {
+              try {
+                const home = await getHome(token);
+                if (!active) return;
+                setDog({ name: home.petName, photoUri: home.petProfileImageUrl });
+                setPersonalityLabel(
+                  getPersonalityComboLabel(home.petPersonalities) ??
+                    home.petPersonalities.map(personalityToLabel).join(' · ')
+                );
+                const mappedPlaces = home.places
+                  .filter((p) => isMainAttraction(p.placeName))
+                  .map((p) => ({
+                    id: String(p.placeId),
+                    name: p.placeName,
+                    category: '관광지' as const,
+                    tags: [],
+                    imageUri: p.imageUrl,
+                    latitude: p.latitude,
+                    longitude: p.longitude,
+                    address: '',
+                    phone: '',
+                    hours: '',
+                  }));
+                // BEST 장소(첨성대/핑크뮬리/황리단길)를 맨 위로 올린다 (안정 정렬이라 나머지 순서는 유지됨).
+                mappedPlaces.sort((a, b) => Number(isBestAttraction(b.name)) - Number(isBestAttraction(a.name)));
+                setPlaces(mappedPlaces);
+              } catch {
+                // 인사말/카드는 기본값으로도 자연스럽게 보이므로 조용히 무시
+              }
+            })(),
+            // 발자국 수는 "오늘까지 모은" 전체 누적치라, home.footprintCount(단일 값) 하나만
+            // 믿지 않고 여행 기록(완료된 일정) 전부의 스탬프 앨범 footprintCount를 직접 더한다.
+            (async () => {
+              try {
+                const travelRecords = await getTravelRecords(token);
+                const albums = await Promise.all(
+                  travelRecords.records.map((r) => getStampAlbum(r.scheduleId, token).catch(() => null))
+                );
+                if (!active) return;
+                const total = albums.reduce((sum, album) => sum + (album?.footprintCount ?? 0), 0);
+                setFootprintCount(total);
+              } catch {
+                // 발자국 합계 집계 실패는 조용히 무시 — 이전에 표시된 값을 유지한다.
+              }
+            })(),
+            (async () => {
+              try {
+                const unread = await hasUnreadUpdateNews();
+                if (active) setHasUnreadNotification(unread);
+              } catch {
+                // 알림 미확인 개수 조회 실패는 무시 — 벨 아이콘은 이전 상태로 유지된다.
+              }
+            })(),
+          ]);
         }
 
+        if (!active) return;
         if (justOnboarded === '1') {
           setCelebrationStampIndex(0);
           router.setParams({ justOnboarded: undefined });
           return;
         }
         const pendingToast = await popPendingStampToast();
+        if (!active) return;
         if (pendingToast !== null) setCelebrationStampIndex(pendingToast);
 
         // 오후 9시~자정 사이, 오늘 '시작'한 일정 중 아직 스크랩하지 않은 게 있으면 토스트로
         // 알려준다(세션당 한 번). 탭하면 그때 스크랩 화면을 연다.
         if (!scrapToastShownRef.current && new Date().getHours() >= 21) {
           const pendingSchedule = await getPendingScrapSchedule();
-          if (pendingSchedule) {
-            const token = await getAccessToken();
-            if (token) {
-              scrapToastShownRef.current = true;
-              scrapToastCandidateRef.current = { schedule: pendingSchedule, token };
-              setToastMsg('일정이 종료 됐나요?');
-              setToastSubtitle('스크랩으로 오늘 하루를 기록해보세요');
-            }
+          if (!active) return;
+          if (pendingSchedule && token) {
+            scrapToastShownRef.current = true;
+            scrapToastCandidateRef.current = { schedule: pendingSchedule, token };
+            setToastMsg('일정이 종료 됐나요?');
+            setToastSubtitle('스크랩으로 오늘 하루를 기록해보세요');
           }
         }
       })();
+      return () => {
+        active = false;
+      };
     }, [justOnboarded])
   );
 

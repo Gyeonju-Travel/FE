@@ -189,9 +189,21 @@ export default function MapScreen() {
     mapRef.current?.updateMyLocation(loc.lat, loc.lng);
   };
 
+  const PLACE_CACHE_TTL_MS = 3 * 60 * 1000;
+  const placesCacheRef = useRef<Map<string, { places: MapPlace[]; expiresAt: number }>>(new Map());
+  const searchCategoryCacheRef = useRef<Map<string, { places: MapPlace[]; expiresAt: number }>>(new Map());
+  const mapReadyRef = useRef(false);
+
   const fetchPlaces = async (category: Category) => {
     const token = await getAccessToken();
     if (!token) return;
+    // '전체'와 '내 저장'은 동일한 전체 장소 목록(size: 200)을 조회하므로 캐시 키를 공유한다.
+    const cacheKey = `${token}:${category === '전체' || category === SAVED_FILTER ? 'ALL' : category}`;
+    const cached = placesCacheRef.current.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      setPlaces(cached.places);
+      return;
+    }
     try {
       const result = await searchPlaces(
         {
@@ -200,7 +212,9 @@ export default function MapScreen() {
         },
         token
       );
-      setPlaces(result.places.map(toMapPlace));
+      const mapped = result.places.map(toMapPlace);
+      placesCacheRef.current.set(cacheKey, { places: mapped, expiresAt: Date.now() + PLACE_CACHE_TTL_MS });
+      setPlaces(mapped);
     } catch (e) {
       const message = e instanceof ApiError ? e.message : '장소 정보를 불러오지 못했어요.';
       setToastSubtitle(undefined);
@@ -292,7 +306,11 @@ export default function MapScreen() {
         const place = toMapPlaceDetail(detail);
         setSelectedPlace(place);
         setSoloPlace(place);
-        mapRef.current?.moveTo(place.latitude, place.longitude);
+        if (mapReadyRef.current) {
+          mapRef.current?.moveTo(place.latitude, place.longitude);
+        } else {
+          setPendingMapMove({ lat: place.latitude, lng: place.longitude });
+        }
       } catch (e) {
         const message = e instanceof ApiError ? e.message : '장소 정보를 불러오지 못했어요.';
         setToastSubtitle(undefined);
@@ -308,17 +326,21 @@ export default function MapScreen() {
     const lat = Number(focusLat);
     const lng = Number(focusLng);
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
-    mapRef.current?.moveTo(lat, lng);
+    if (mapReadyRef.current) {
+      mapRef.current?.moveTo(lat, lng);
+    } else {
+      setPendingMapMove({ lat, lng });
+    }
     if (focusLabel) {
       setToastSubtitle(undefined);
       setToastMsg(`${focusLabel} 근처로 이동했어요.`);
     }
   }, [focusLat, focusLng, focusLabel]);
 
-  // KakaoMap은 WebView라 ref가 붙어도 내부 카카오맵(window.kakaoMap)이 아직 안 만들어졌으면
-  // moveTo가 조용히 무시된다. 검색 오버레이를 닫을 때마다 WebView가 통째로 리로드되므로,
-  // 진짜로 지도 초기화가 끝났다는 신호(onMapReady)를 받은 뒤에야 대기 중인 이동을 실행한다.
+  // KakaoMap WebView 초기화가 끝나기 전에 들어온 이동 요청은 onMapReady에서 처리한다.
+  // 이미 준비된 상태라면 검색 오버레이를 닫아도 WebView를 재로딩하지 않고 즉시 moveTo를 호출한다.
   const handleMapReady = () => {
+    mapReadyRef.current = true;
     if (pendingMapMove) {
       mapRef.current?.moveTo(pendingMapMove.lat, pendingMapMove.lng);
       setPendingMapMove(null);
@@ -426,18 +448,31 @@ export default function MapScreen() {
     setKeyword('');
     setSearchResults([]);
     Keyboard.dismiss();
-    setPendingMapMove({ lat: place.latitude, lng: place.longitude });
+    if (mapReadyRef.current) {
+      mapRef.current?.moveTo(place.latitude, place.longitude);
+    } else {
+      setPendingMapMove({ lat: place.latitude, lng: place.longitude });
+    }
     openPlaceDetail(place, { solo: true });
   };
 
   const fetchCategoryResults = async (category: SearchCategory) => {
-    setCategoryLoading(true);
-    try {
-      const token = await getAccessToken();
-      if (!token) {
-        setCategoryResults([]);
+    const token = await getAccessToken();
+    if (!token) {
+      setCategoryResults([]);
+      return;
+    }
+    if (category !== SAVED_FILTER) {
+      const cacheKey = `${token}:${category}`;
+      const cached = searchCategoryCacheRef.current.get(cacheKey);
+      if (cached && Date.now() < cached.expiresAt) {
+        setCategoryResults(cached.places);
+        setCategoryLoading(false);
         return;
       }
+    }
+    setCategoryLoading(true);
+    try {
       if (category === SAVED_FILTER) {
         const bookmarks = await getBookmarks(undefined, token);
         setCategoryResults(bookmarks.map(toMapPlace));
@@ -449,6 +484,10 @@ export default function MapScreen() {
           places = places.filter((p) => isMainAttraction(p.name));
           places.sort((a, b) => Number(isBestAttraction(b.name)) - Number(isBestAttraction(a.name)));
         }
+        searchCategoryCacheRef.current.set(`${token}:${category}`, {
+          places,
+          expiresAt: Date.now() + PLACE_CACHE_TTL_MS,
+        });
         setCategoryResults(places);
       }
     } catch (e) {
@@ -563,158 +602,9 @@ export default function MapScreen() {
 
   const showKeywordResults = keyword.trim().length > 0;
 
-  // ─── 지도 검색 화면 (전체 화면 오버레이) ─────────────────────────────────────
-  if (searchFocused) {
-    return (
-      <View style={[ss.container, { paddingTop: insets.top + 12 }]}>
-        <View style={ss.searchBarRow}>
-          <View style={[styles.searchBar, ss.searchBarFlex]}>
-            <Image source={require('@/assets/icons/search.png')} style={styles.searchIcon} resizeMode="contain" />
-            <TextInput
-              style={styles.searchInput}
-              placeholder="어디로 떠날까요?"
-              placeholderTextColor={Colors.textMuted}
-              returnKeyType="search"
-              autoFocus
-              value={keyword}
-              onChangeText={setKeyword}
-              onSubmitEditing={handleSearchSubmit}
-            />
-            {keyword.length > 0 && (
-              <TouchableOpacity onPress={handleClearSearch} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-                <Text style={styles.searchClear}>×</Text>
-              </TouchableOpacity>
-            )}
-          </View>
-          <TouchableOpacity onPress={exitSearchMode} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-            <Text style={ss.cancelText}>취소</Text>
-          </TouchableOpacity>
-        </View>
-
-        <ScrollView
-          style={{ flex: 1 }}
-          keyboardShouldPersistTaps="handled"
-          contentContainerStyle={ss.scrollContent}
-        >
-          {showKeywordResults ? (
-            searching ? (
-              <Text style={ss.emptyText}>검색 중...</Text>
-            ) : searchResults.length === 0 ? (
-              <View style={ss.emptyState}>
-                <PlaceBlankIllustration width={140} height={116} />
-                <Text style={ss.emptyText}>검색 결과가 없어요.</Text>
-              </View>
-            ) : (
-              searchResults.map((place) => (
-                <PlaceRow key={place.id} place={place} onPress={() => handleSearchResultPress(place)} />
-              ))
-            )
-          ) : searchCategory ? (
-            <>
-              <TouchableOpacity
-                style={ss.backRow}
-                activeOpacity={0.7}
-                onPress={() => setSearchCategory(null)}
-              >
-                <Text style={ss.backArrow}>←</Text>
-                <Text style={ss.sectionTitle}>{searchCategory}</Text>
-              </TouchableOpacity>
-              {categoryLoading ? (
-                <Text style={ss.emptyText}>불러오는 중...</Text>
-              ) : categoryResults.length === 0 ? (
-                <Text style={ss.emptyText}>
-                  {searchCategory === SAVED_FILTER ? '저장한 장소가 없어요.' : '표시할 장소가 없어요.'}
-                </Text>
-              ) : (
-                categoryResults.map((place) => (
-                  <PlaceRow key={place.id} place={place} onPress={() => handleSearchResultPress(place)} />
-                ))
-              )}
-            </>
-          ) : (
-            <>
-              <View style={ss.categoryGrid}>
-                {SEARCH_CATEGORIES.map(({ label, Icon }) => {
-                  const style = SEARCH_CATEGORY_STYLE[label];
-                  return (
-                    <TouchableOpacity
-                      key={label}
-                      style={ss.categoryBtn}
-                      activeOpacity={0.8}
-                      onPress={() => handleSelectSearchCategory(label)}
-                    >
-                      <View style={ss.categoryIconBox}>
-                        <Icon width={28} height={28} color={style.iconColor} />
-                      </View>
-                      <Text style={ss.categoryBtnLabel}>{label}</Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </View>
-
-              <View style={ss.sectionHeaderRow}>
-                <Text style={ss.sectionTitle}>최근 검색</Text>
-                {recentSearches.length > 0 && (
-                  <TouchableOpacity onPress={handleClearAllRecent} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-                    <Text style={ss.clearAllText}>전체 삭제</Text>
-                  </TouchableOpacity>
-                )}
-              </View>
-              {recentSearches.length === 0 ? (
-                <Text style={ss.emptyText}>최근 검색 내역이 없어요.</Text>
-              ) : (
-                <View style={ss.recentGrid}>
-                  {recentSearches.slice(0, MAX_VISIBLE_RECENT_SEARCHES).map((term) => (
-                    <View key={term} style={ss.recentChip}>
-                      <TouchableOpacity
-                        style={ss.recentChipMain}
-                        activeOpacity={0.7}
-                        onPress={() => handleRecentSearchPress(term)}
-                      >
-                        <RecentSearchIcon width={14} height={14} color={Colors.textMuted} />
-                        <Text style={ss.recentChipText} numberOfLines={1}>
-                          {term}
-                        </Text>
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        onPress={() => handleRemoveRecentSearch(term)}
-                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                      >
-                        <Text style={ss.recentChipRemove}>×</Text>
-                      </TouchableOpacity>
-                    </View>
-                  ))}
-                </View>
-              )}
-
-              <View style={ss.divider} />
-
-              <Text style={ss.sectionTitle}>추천 목적지</Text>
-              <View style={{ marginTop: 14 }}>
-                {recommendedPlaces.map((place) => (
-                  <PlaceRow key={place.id} place={place} onPress={() => handleSearchResultPress(place)} />
-                ))}
-              </View>
-            </>
-          )}
-        </ScrollView>
-
-        {showKeywordResults && !searching && searchResults.length === 0 && (
-          <TouchableOpacity style={ss.reportFooter} activeOpacity={0.7} onPress={handleGoReportPlace}>
-            <Text style={ss.reportFooterText}>찾으시는 장소가 없나요?</Text>
-            <View style={ss.reportFooterRow}>
-              <Text style={ss.reportFooterTextBold}>장소 제보하러 가기</Text>
-              <ChevronRightIcon width={5} height={9} color={Colors.textBody2} />
-            </View>
-          </TouchableOpacity>
-        )}
-      </View>
-    );
-  }
-
   return (
     <View style={styles.container}>
-      {/* 카카오맵 */}
+      {/* 카카오맵 (검색 오버레이를 열어도 마운트를 유지해 닫을 때 WebView 재로딩 지연을 없앤다) */}
       <KakaoMap
         ref={mapRef}
         latitude={soloPlace?.latitude ?? mapFocus?.lat}
@@ -774,18 +664,6 @@ export default function MapScreen() {
         onToggleLike={handleToggleLike}
       />
 
-      <Toast
-        message={toastMsg}
-        subtitle={toastSubtitle}
-        onHide={() => {
-          setToastMsg(null);
-          setToastSubtitle(undefined);
-        }}
-        onPress={toastMsg?.startsWith('위치 접근 권한') ? () => Linking.openSettings() : undefined}
-        bottom={20}
-        icon={toastMsg === '장소가 저장됐어요!' ? <ToastPlaceSavedIcon width={22} height={19} /> : undefined}
-      />
-
       {/* 줌 버튼 — 테스트용, 개발 빌드에서만 표시. 바텀시트가 닫혀있을 때만 표시 */}
       {__DEV__ && !selectedPlace && (
         <View style={styles.zoomContainer}>
@@ -823,6 +701,165 @@ export default function MapScreen() {
           <MapMyLocationIcon width={22} height={22} color="#A89E9C" />
         </TouchableOpacity>
       </Animated.View>
+
+      {/* 지도 검색 화면 (전체 화면 오버레이 — 지도 위에 덮어 WebView 재로딩 방지) */}
+      {searchFocused && (
+        <View style={[StyleSheet.absoluteFill, ss.container, { paddingTop: insets.top + 12, zIndex: 50, elevation: 50 }]}>
+          <View style={ss.searchBarRow}>
+            <View style={[styles.searchBar, ss.searchBarFlex]}>
+              <Image source={require('@/assets/icons/search.png')} style={styles.searchIcon} resizeMode="contain" />
+              <TextInput
+                style={styles.searchInput}
+                placeholder="어디로 떠날까요?"
+                placeholderTextColor={Colors.textMuted}
+                returnKeyType="search"
+                autoFocus
+                value={keyword}
+                onChangeText={setKeyword}
+                onSubmitEditing={handleSearchSubmit}
+              />
+              {keyword.length > 0 && (
+                <TouchableOpacity onPress={handleClearSearch} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+                  <Text style={styles.searchClear}>×</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+            <TouchableOpacity onPress={exitSearchMode} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+              <Text style={ss.cancelText}>취소</Text>
+            </TouchableOpacity>
+          </View>
+
+          <ScrollView
+            style={{ flex: 1 }}
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={ss.scrollContent}
+          >
+            {showKeywordResults ? (
+              searching ? (
+                <Text style={ss.emptyText}>검색 중...</Text>
+              ) : searchResults.length === 0 ? (
+                <View style={ss.emptyState}>
+                  <PlaceBlankIllustration width={140} height={116} />
+                  <Text style={ss.emptyText}>검색 결과가 없어요.</Text>
+                </View>
+              ) : (
+                searchResults.map((place) => (
+                  <PlaceRow key={place.id} place={place} onPress={() => handleSearchResultPress(place)} />
+                ))
+              )
+            ) : searchCategory ? (
+              <>
+                <TouchableOpacity
+                  style={ss.backRow}
+                  activeOpacity={0.7}
+                  onPress={() => setSearchCategory(null)}
+                >
+                  <Text style={ss.backArrow}>←</Text>
+                  <Text style={ss.sectionTitle}>{searchCategory}</Text>
+                </TouchableOpacity>
+                {categoryLoading ? (
+                  <Text style={ss.emptyText}>불러오는 중...</Text>
+                ) : categoryResults.length === 0 ? (
+                  <Text style={ss.emptyText}>
+                    {searchCategory === SAVED_FILTER ? '저장한 장소가 없어요.' : '표시할 장소가 없어요.'}
+                  </Text>
+                ) : (
+                  categoryResults.map((place) => (
+                    <PlaceRow key={place.id} place={place} onPress={() => handleSearchResultPress(place)} />
+                  ))
+                )}
+              </>
+            ) : (
+              <>
+                <View style={ss.categoryGrid}>
+                  {SEARCH_CATEGORIES.map(({ label, Icon }) => {
+                    const style = SEARCH_CATEGORY_STYLE[label];
+                    return (
+                      <TouchableOpacity
+                        key={label}
+                        style={ss.categoryBtn}
+                        activeOpacity={0.8}
+                        onPress={() => handleSelectSearchCategory(label)}
+                      >
+                        <View style={ss.categoryIconBox}>
+                          <Icon width={28} height={28} color={style.iconColor} />
+                        </View>
+                        <Text style={ss.categoryBtnLabel}>{label}</Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+
+                <View style={ss.sectionHeaderRow}>
+                  <Text style={ss.sectionTitle}>최근 검색</Text>
+                  {recentSearches.length > 0 && (
+                    <TouchableOpacity onPress={handleClearAllRecent} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+                      <Text style={ss.clearAllText}>전체 삭제</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+                {recentSearches.length === 0 ? (
+                  <Text style={ss.emptyText}>최근 검색 내역이 없어요.</Text>
+                ) : (
+                  <View style={ss.recentGrid}>
+                    {recentSearches.slice(0, MAX_VISIBLE_RECENT_SEARCHES).map((term) => (
+                      <View key={term} style={ss.recentChip}>
+                        <TouchableOpacity
+                          style={ss.recentChipMain}
+                          activeOpacity={0.7}
+                          onPress={() => handleRecentSearchPress(term)}
+                        >
+                          <RecentSearchIcon width={14} height={14} color={Colors.textMuted} />
+                          <Text style={ss.recentChipText} numberOfLines={1}>
+                            {term}
+                          </Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          onPress={() => handleRemoveRecentSearch(term)}
+                          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                        >
+                          <Text style={ss.recentChipRemove}>×</Text>
+                        </TouchableOpacity>
+                      </View>
+                    ))}
+                  </View>
+                )}
+
+                <View style={ss.divider} />
+
+                <Text style={ss.sectionTitle}>추천 목적지</Text>
+                <View style={{ marginTop: 14 }}>
+                  {recommendedPlaces.map((place) => (
+                    <PlaceRow key={place.id} place={place} onPress={() => handleSearchResultPress(place)} />
+                  ))}
+                </View>
+              </>
+            )}
+          </ScrollView>
+
+          {showKeywordResults && !searching && searchResults.length === 0 && (
+            <TouchableOpacity style={ss.reportFooter} activeOpacity={0.7} onPress={handleGoReportPlace}>
+              <Text style={ss.reportFooterText}>찾으시는 장소가 없나요?</Text>
+              <View style={ss.reportFooterRow}>
+                <Text style={ss.reportFooterTextBold}>장소 제보하러 가기</Text>
+                <ChevronRightIcon width={5} height={9} color={Colors.textBody2} />
+              </View>
+            </TouchableOpacity>
+          )}
+        </View>
+      )}
+
+      <Toast
+        message={toastMsg}
+        subtitle={toastSubtitle}
+        onHide={() => {
+          setToastMsg(null);
+          setToastSubtitle(undefined);
+        }}
+        onPress={toastMsg?.startsWith('위치 접근 권한') ? () => Linking.openSettings() : undefined}
+        bottom={20}
+        icon={toastMsg === '장소가 저장됐어요!' ? <ToastPlaceSavedIcon width={22} height={19} /> : undefined}
+      />
     </View>
   );
 }
