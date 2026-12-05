@@ -33,32 +33,33 @@ export default function LoginScreen() {
   const [submitted, setSubmitted] = useState(false);
   const [loginApiError, setLoginApiError] = useState<string | null>(null);
 
-  const emailError = email.length > 0 && !EMAIL_REGEX.test(email)
+  const trimmedEmail = email.trim();
+  const emailError = trimmedEmail.length > 0 && !EMAIL_REGEX.test(trimmedEmail)
     ? '이메일 주소 형식으로 입력해 주세요'
-    : submitted && !email
+    : submitted && !trimmedEmail
     ? '이메일을 입력해 주세요.'
     : null;
   const passwordError = submitted && !password ? '비밀번호를 입력해 주세요.' : loginApiError;
 
   const handleLogin = async () => {
     setSubmitted(true);
-    if (!email || !password || emailError) {
+    if (!trimmedEmail || !password || emailError) {
       return;
     }
     setLoading(true);
-    console.log('[로그인] 시도:', email);
+    console.log('[로그인] 시도:', trimmedEmail);
     try {
-      const result = await login({ email, password });
+      const result = await login({ email: trimmedEmail, password });
       console.log('[로그인] 성공. memberId:', result.memberId, 'onboardingCompleted:', result.onboardingCompleted);
       // 이 기기에 다른 계정의 세션이 남아있던 상태(로그아웃/탈퇴 없이 세션만 끊긴 경우 등)로
       // 로그인하면, 그 계정의 로컬 캐시(스탬프 등)가 지금 로그인한 계정에 섞여 보일 수 있다 —
       // 저장된 이전 계정과 이메일이 다를 때만 지운다(같은 계정 재로그인은 로컬 진행 상황 보존).
       const previousEmail = await getAccountEmail();
-      if (previousEmail && previousEmail !== email.trim()) {
+      if (previousEmail && previousEmail !== trimmedEmail) {
         await clearAccountLocalData();
       }
       await saveTokens(result.accessToken, result.refreshToken);
-      await saveAccountEmail(email.trim());
+      await saveAccountEmail(trimmedEmail);
       registerPushToken(result.accessToken);
       router.replace(result.onboardingCompleted ? '/(tabs)' : '/signup-complete');
     } catch (e) {
