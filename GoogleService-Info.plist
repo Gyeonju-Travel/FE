@@ -9,7 +9,7 @@
 	<key>PLIST_VERSION</key>
 	<string>1</string>
 	<key>BUNDLE_ID</key>
-	<string>com.gyeonjutravel.project</string>
+	<string>com.gyeonjutravel</string>
 	<key>PROJECT_ID</key>
 	<string>gyeonju-travel</string>
 	<key>STORAGE_BUCKET</key>
@@ -25,6 +25,6 @@
 	<key>IS_SIGNIN_ENABLED</key>
 	<true></true>
 	<key>GOOGLE_APP_ID</key>
-	<string>1:182927890578:ios:1b75271099a8a106a32e4b</string>
+	<string>1:182927890578:ios:3c5fd89a24ae12c6a32e4b</string>
 </dict>
 </plist>
