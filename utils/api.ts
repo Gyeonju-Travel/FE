@@ -7,8 +7,10 @@ import { clearSessionTokens, getAccessToken, getRefreshToken, saveTokens } from 
 // 로그가 자동으로 남으므로, 다른 곳에서 직접 fetch로 백엔드를 호출하지 않는다.
 const API_BASE_URL = process.env.EXPO_PUBLIC_API_BASE_URL;
 
-const REQUEST_TIMEOUT_MS = 15_000;
-const UPLOAD_TIMEOUT_MS = 30_000;
+// 백엔드 서버가 시드니 리전에 배치되어 왕복 지연/콜드스타트가 길어질 수 있으므로
+// 일반 요청 30초, 사진 멀티파트 업로드 60초로 넉넉하게 타임아웃을 잡는다.
+const REQUEST_TIMEOUT_MS = 30_000;
+const UPLOAD_TIMEOUT_MS = 60_000;
 
 async function fetchWithTimeout(
   url: string,
