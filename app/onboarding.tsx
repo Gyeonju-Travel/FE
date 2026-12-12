@@ -174,6 +174,7 @@ export default function OnboardingScreen() {
     }
     const token = await getAccessToken();
     if (!token) {
+      if (router.canDismiss()) router.dismissAll();
       router.replace('/(tabs)');
       return;
     }
@@ -193,6 +194,7 @@ export default function OnboardingScreen() {
         token,
         photoUri || null
       );
+      if (router.canDismiss()) router.dismissAll();
       router.replace({ pathname: '/(tabs)', params: { justOnboarded: '1' } });
     } catch (e) {
       const message = e instanceof ApiError ? e.message : '반려견 등록에 실패했어요. 잠시 후 다시 시도해주세요.';

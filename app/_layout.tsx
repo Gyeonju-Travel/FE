@@ -56,10 +56,10 @@ export default function RootLayout() {
         <Stack.Screen name="login" />
         <Stack.Screen name="signup" />
         <Stack.Screen name="forgot-password" />
-        <Stack.Screen name="signup-complete" />
+        <Stack.Screen name="signup-complete" options={{ gestureEnabled: false }} />
         <Stack.Screen name="terms-detail" />
         <Stack.Screen name="onboarding" />
-        <Stack.Screen name="(tabs)" />
+        <Stack.Screen name="(tabs)" options={{ gestureEnabled: false }} />
       </Stack>
       <AppAlertHost />
     </GestureHandlerRootView>

@@ -237,6 +237,7 @@ export default function SignupScreen() {
       }
       await saveAccountEmail(result.email);
       registerPushToken(result.accessToken);
+      if (router.canDismiss()) router.dismissAll();
       router.replace('/signup-complete');
     } catch (e) {
       if (e instanceof ApiError) {
